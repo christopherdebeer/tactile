@@ -1,7 +1,15 @@
-# Current experiment — v0.7.0 direct dial
+# Current experiment — v0.7.1 direct dial
 
 The owner found v0.6 unpleasant to use. v0.7 replaces integrated rate control
 with an angle-to-speed dial and stabilises the text independently of dial centre.
+
+Hardware observation on `pebble-01` (v0.7.0): the upright text sat 90°
+counter-clockwise. The reader assumed sensor +Y was screen-up; screen-up is
+sensor −X. v0.7.1 adds the board mounting rotation (`board.h`, USB
+`reader mount`) and a host test for it. To confirm on the device: text upright
+when held upright, and clockwise still reads forward (the rotation is about the
+dial axis, so it should). If upright is now 180° off, `reader mount 3` corrects
+it without a rebuild.
 
 Host regressions cover constant held speed, slow turns, centre stop/hysteresis,
 reverse, bounded rate, pitch without navigation, stale/flat-sensor pause,

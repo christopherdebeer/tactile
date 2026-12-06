@@ -58,7 +58,11 @@ static volatile bool button_down = false;
 static volatile bool mouse_clutch = false;
 static volatile bool telemetry_view = false;
 static volatile bool portal_requested = false;
-static volatile bool tutorial_restart_requested = false;
+/* Reader is owned by the sensor task; other tasks post requests. */
+static volatile bool reader_recentre_requested = false;
+static volatile int reader_pace_request = 0;
+static volatile int reader_invert_request = -1;
+static volatile int imu_quarter_turns = TACTILE_IMU_QUARTER_TURNS;
 static volatile uint32_t button_count = 0;
 static volatile uint32_t telemetry_sequence = 0;
 static volatile uint32_t telemetry_dropped = 0;
@@ -67,13 +71,8 @@ static bool bmi270_found = false;
 static char device_role[32] = "unassigned";
 static char device_id[7] = "000000";
 static QueueHandle_t display_sample_queue;
-static QueueHandle_t reader_samples;
+static QueueHandle_t reader_frames;
 static volatile bool diagnostics;
-typedef struct {
-    float angular_velocity[3];
-    float gravity[3];
-    int64_t time;
-} reader_sample_t;
 
 typedef struct {
     tactile_sensor_sample_t sensors;
@@ -284,67 +283,12 @@ static void button_loop(void *context) {
     int64_t started_at_us = esp_timer_get_time();
     int64_t pressed_at_us = last == 0 ? started_at_us : 0;
     bool boot_portal_handled = false;
-    char note[96] = "", pace[8] = "", roll_inverted[2] = "",
-         pitch_inverted[2] = "", tutorial_setting[2] = "";
-    read_setting("aw_note", note, sizeof(note));
-    int pace_ms = 440;
-    if (read_setting("reader_ms", pace, sizeof(pace))) {
-        int configured = atoi(pace);
-        if (configured >= 150 && configured <= 2000) pace_ms = configured;
-    } else if (read_setting("aw_pace", pace, sizeof(pace))) {
-        static const int legacy_paces[] = {640, 440, 260};
-        int legacy = pace[0] - '0';
-        if (legacy >= 0 && legacy < 3) pace_ms = legacy_paces[legacy];
-    }
-    read_setting("reader_roll_inv", roll_inverted, sizeof(roll_inverted));
-    read_setting("reader_pitch_inv", pitch_inverted, sizeof(pitch_inverted));
-    bool tutorial_saved =
-        read_setting("reader_tutorial", tutorial_setting,
-                     sizeof(tutorial_setting)) &&
-        tutorial_setting[0] == '1';
-    aw_init(pace_ms, roll_inverted[0] == '1', pitch_inverted[0] == '1',
-            tutorial_saved, note, started_at_us / 1000);
-    aw_frame_t previous = {0};
-    reader_sample_t motion = {0};
-    int64_t redraw = 0;
     while (true) {
         int now = gpio_get_level((gpio_num_t)TACTILE_BUTTON);
         button_down = now == 0;
         int64_t us = esp_timer_get_time();
         bool boot_window = us - started_at_us < BOOT_PORTAL_WINDOW_US;
-        bool pointer_before = diagnostics || aw_pointer();
-        if (reader_samples) xQueueReceive(reader_samples, &motion, 0);
-        bool available = motion.time && us-motion.time < 150000;
-        bool reader_active = !diagnostics && !portal_requested && !tactile_wifi_portal_active();
-        if (reader_active) {
-            if (tutorial_restart_requested) {
-                tutorial_restart_requested = false;
-                tutorial_saved = false;
-                save_setting("reader_tutorial", "0");
-                aw_tutorial_restart(us / 1000);
-                memset(&previous, 0, sizeof(previous));
-                ESP_LOGI(TAG, "Reader tutorial restarted");
-            }
-            aw_gravity(motion.gravity);
-            aw_tick(us / 1000, motion.angular_velocity, available);
-            aw_state_t reader_state;
-            aw_state(&reader_state);
-            if (reader_state.tutorial_complete && !tutorial_saved) {
-                if (save_setting("reader_tutorial", "1") == ESP_OK) {
-                    tutorial_saved = true;
-                    ESP_LOGI(TAG, "Reader tutorial capability gate completed");
-                } else {
-                    ESP_LOGW(TAG, "Could not persist tutorial completion");
-                }
-            }
-            aw_frame_t frame;
-            aw_frame(&frame);
-            if (memcmp(&previous, &frame, sizeof(frame)) || us >= redraw) {
-                tactile_display_reader(&frame);
-                previous = frame;
-                redraw = us + 1000000;
-            }
-        }
+        bool pointer_before = diagnostics;
         mouse_clutch = pointer_before && !boot_window && now == 0 && !portal_requested &&
                        !tactile_wifi_portal_active();
         if (last && !now) {
@@ -395,9 +339,15 @@ static void button_loop(void *context) {
 static void display_loop(void *context) {
     (void)context;
     display_sample_t sample;
+    aw_frame_t reader_frame;
     while (true) {
-        if (xQueueReceive(display_sample_queue, &sample, portMAX_DELAY) ==
-            pdTRUE) {
+        /* Drawing lives here so a slow SPI frame never delays sensing. */
+        if (reader_frames &&
+            xQueueReceive(reader_frames, &reader_frame, pdMS_TO_TICKS(10)) ==
+                pdTRUE) {
+            tactile_display_reader(&reader_frame);
+        }
+        if (xQueueReceive(display_sample_queue, &sample, 0) == pdTRUE) {
             tactile_display_telemetry(
                 sample.sensors.acceleration_mps2,
                 sample.sensors.angular_velocity_rps,
@@ -411,6 +361,66 @@ static void display_loop(void *context) {
     }
 }
 
+static void reader_setup(void) {
+    char setting[8] = "";
+    int pace_ms = 440;
+    if (read_setting("reader_ms", setting, sizeof(setting))) {
+        int configured = atoi(setting);
+        if (configured >= 150 && configured <= 2000) pace_ms = configured;
+    } else if (read_setting("aw_pace", setting, sizeof(setting))) {
+        static const int legacy_paces[] = {640, 440, 260};
+        int legacy = setting[0] - '0';
+        if (legacy >= 0 && legacy < 3) pace_ms = legacy_paces[legacy];
+    }
+    if (read_setting("imu_quarters", setting, sizeof(setting)) &&
+        setting[0] >= '0' && setting[0] <= '3') {
+        imu_quarter_turns = setting[0] - '0';
+    }
+    bool inverted = read_setting("reader_roll_inv", setting, sizeof(setting)) &&
+                    setting[0] == '1';
+    aw_init(pace_ms, inverted, (uint32_t)(esp_timer_get_time() / 1000));
+}
+
+/* One reader tick per valid 100Hz sample, on the sample's own timestamp. */
+static void reader_step(const tactile_sensor_sample_t *sample,
+                        int64_t timestamp) {
+    static bool was_active;
+    static aw_frame_t shown;
+    static int64_t heartbeat;
+    if (reader_pace_request) {
+        aw_set_pace_ms(reader_pace_request);
+        reader_pace_request = 0;
+    }
+    if (reader_invert_request >= 0) {
+        aw_set_roll_inverted(reader_invert_request != 0);
+        reader_invert_request = -1;
+    }
+    if (reader_recentre_requested) {
+        reader_recentre_requested = false;
+        aw_recentre();
+    }
+    if (diagnostics || portal_requested || tactile_wifi_portal_active()) {
+        was_active = false;
+        return;
+    }
+    float acceleration[3], angular_velocity[3];
+    int turns = imu_quarter_turns;
+    tactile_imu_to_screen(sample->acceleration_mps2, acceleration, turns);
+    tactile_imu_to_screen(sample->angular_velocity_rps, angular_velocity,
+                          turns);
+    aw_tick((uint32_t)(timestamp / 1000), acceleration, angular_velocity,
+            true);
+    aw_frame_t frame;
+    aw_frame(&frame);
+    if (!was_active || memcmp(&frame, &shown, sizeof(frame)) ||
+        timestamp >= heartbeat) {
+        if (reader_frames) xQueueOverwrite(reader_frames, &frame);
+        shown = frame;
+        heartbeat = timestamp + 1000000;
+    }
+    was_active = true;
+}
+
 static void sensor_loop(void *context) {
     (void)context;
     const TickType_t period = pdMS_TO_TICKS(10);
@@ -419,6 +429,7 @@ static void sensor_loop(void *context) {
     uint32_t last_emitted = UINT32_MAX;
     int64_t previous_timestamp = 0;
     bool was_enabled = false;
+    reader_setup();
 
     while (true) {
         vTaskDelayUntil(&wake, period);
@@ -451,16 +462,7 @@ static void sensor_loop(void *context) {
             telemetry_sequence = sequence;
             continue;
         }
-        if (reader_samples && (sequence % 2) == 0) {
-            const float *g = sample.angular_velocity_rps;
-            const float *a = sample.acceleration_mps2;
-            reader_sample_t r = {
-                {g[0], g[1], g[2]},
-                {a[0], a[1], a[2]},
-                timestamp
-            };
-            xQueueOverwrite(reader_samples, &r);
-        }
+        reader_step(&sample, timestamp);
         tactile_ble_mouse_sample(sample.angular_velocity_rps, mouse_clutch);
         float mouse_motion[2];
         tactile_ble_mouse_motion(sample.angular_velocity_rps, mouse_motion);
@@ -493,10 +495,7 @@ static void sensor_loop(void *context) {
                 "\"reader\":{\"ready\":%s,\"roll_rad\":%.6f,"
                 "\"pitch_rad\":%.6f,\"rate\":%.3f,"
                 "\"text_rotation_rad\":%.6f,\"word_index\":%d,"
-                "\"roll_active\":%s,\"roll_armed\":%s,"
-                "\"tilt_latched\":%s,"
-                "\"focused\":%s,\"tutorial_active\":%s,"
-                "\"tutorial_complete\":%s,\"tutorial_stage\":\"%s\"},"
+                "\"dial_active\":%s,\"mount_quarter_turns\":%d},"
                 "\"button\":%s,\"capacitance\":[],\"pressure\":[],"
                 "\"quality_flags\":%u}\n",
                 device_id, device_role, esp_app_get_description()->version,
@@ -511,13 +510,8 @@ static void sensor_loop(void *context) {
                 reader.roll_radians, reader.pitch_radians,
                 reader.rate_multiplier,
                 reader.text_rotation_radians, reader.word_index,
-                reader.roll_active ? "true" : "false",
-                reader.roll_armed ? "true" : "false",
-                reader.tilt_latched ? "true" : "false",
-                reader.focused ? "true" : "false",
-                reader.tutorial_active ? "true" : "false",
-                reader.tutorial_complete ? "true" : "false",
-                aw_tutorial_stage_name(reader.tutorial_stage),
+                reader.dial_active ? "true" : "false",
+                imu_quarter_turns & 3,
                 button_down ? "true" : "false", sample.quality_flags);
             last_emitted = sequence;
             ++telemetry_emitted;
@@ -597,29 +591,26 @@ static void console_loop(void *context) {
         prompt_visible = false;
         line[strcspn(line, "\r\n")] = 0;
         if (!strcmp(line, "help")) {
-            puts("help | status | view reader|debug|telemetry | reader pace <150-2000> | reader invert-roll on|off | reader invert-pitch on|off | reader centre | reader tutorial restart | mouse axis x|y | mouse invert-y on|off | mouse gain <horizontal> <vertical> | portal | stream on|off | mark <label> | role <name> | wifi <ssid> <password> | clearwifi | ota | reboot");
+            puts("help | status | view reader|debug|telemetry | reader pace <150-2000> | reader invert-roll on|off | reader centre | reader mount <0-3> | mouse axis x|y | mouse invert-y on|off | mouse gain <horizontal> <vertical> | portal | stream on|off | mark <label> | role <name> | wifi <ssid> <password> | clearwifi | ota | reboot");
         } else if (!strcmp(line, "status")) {
             float horizontal_gain;
             float vertical_gain;
             tactile_ble_mouse_gain(&horizontal_gain, &vertical_gain);
             aw_state_t reader;
             aw_state(&reader);
-            printf("version=%s role=%s id=%s wifi=%s portal=%s view=%s reader_pace_ms=%d reader_roll=%s reader_pitch=%s reader_rate=%.2f reader_roll_deg=%.1f reader_pitch_deg=%.1f reader_ready=%s reader_focus=%s tutorial=%s/%s BLE=%s clutch=%s mouse_map=z/%c%s gain=%.1f/%.1f hid_reports=%" PRIu32 " hid_clicks=%" PRIu32 " BMI270=%s BMM150=%s display=%s stream=%s sequence=%" PRIu32 " dropped=%" PRIu32 " emitted=%" PRIu32 " button_count=%" PRIu32 "\n",
+            printf("version=%s role=%s id=%s wifi=%s portal=%s view=%s reader_pace_ms=%d reader_roll=%s reader_mount=%d reader_rate=%.2f reader_roll_deg=%.1f reader_pitch_deg=%.1f reader_text_deg=%.1f reader_ready=%s BLE=%s clutch=%s mouse_map=z/%c%s gain=%.1f/%.1f hid_reports=%" PRIu32 " hid_clicks=%" PRIu32 " BMI270=%s BMM150=%s display=%s stream=%s sequence=%" PRIu32 " dropped=%" PRIu32 " emitted=%" PRIu32 " button_count=%" PRIu32 "\n",
                    esp_app_get_description()->version, device_role, device_id,
                    wifi_online ? "online" : "offline",
                    tactile_wifi_portal_active() ? "active" : "off",
                    diagnostics ? (telemetry_view ? "telemetry" : "debug") : "reader",
                    aw_pace_ms(),
                    aw_roll_inverted() ? "inverted" : "normal",
-                   aw_pitch_inverted() ? "inverted" : "normal",
+                   imu_quarter_turns & 3,
                    reader.rate_multiplier,
                    reader.roll_radians * 180.0f / (float)M_PI,
                    reader.pitch_radians * 180.0f / (float)M_PI,
+                   reader.text_rotation_radians * 180.0f / (float)M_PI,
                    reader.orientation_ready ? "yes" : "no",
-                   reader.focused ? "yes" : "no",
-                   reader.tutorial_active ? "active" :
-                   (reader.tutorial_complete ? "complete" : "off"),
-                   aw_tutorial_stage_name(reader.tutorial_stage),
                    tactile_ble_mouse_connected() ? "connected" :
                    (tactile_ble_mouse_ready() ? "pairing" : "off"),
                    mouse_clutch ? "on" : "off",
@@ -652,7 +643,8 @@ static void console_loop(void *context) {
         } else if (!strncmp(line, "reader pace ", 12)) {
             int configured;
             if (sscanf(line + 12, "%d", &configured) == 1 &&
-                aw_set_pace_ms(configured)) {
+                configured >= 150 && configured <= 2000) {
+                reader_pace_request = configured;
                 char setting[8];
                 snprintf(setting, sizeof(setting), "%d", configured);
                 save_setting("reader_ms", setting);
@@ -664,21 +656,26 @@ static void console_loop(void *context) {
         } else if (!strcmp(line, "reader invert-roll on") ||
                    !strcmp(line, "reader invert-roll off")) {
             bool inverted = !strcmp(line, "reader invert-roll on");
-            aw_set_inversions(inverted, aw_pitch_inverted());
+            reader_invert_request = inverted;
             save_setting("reader_roll_inv", inverted ? "1" : "0");
             printf("Reader roll inversion %s.\n",
                    inverted ? "enabled" : "disabled");
-        } else if (!strcmp(line, "reader invert-pitch on") ||
-                   !strcmp(line, "reader invert-pitch off")) {
-            bool inverted = !strcmp(line, "reader invert-pitch on");
-            aw_set_inversions(aw_roll_inverted(), inverted);
-            save_setting("reader_pitch_inv", inverted ? "1" : "0");
-            printf("Reader pitch inversion %s.\n",
-                   inverted ? "enabled" : "disabled");
-        } else if (!strcmp(line, "reader tutorial restart") ||
-                   !strcmp(line, "reader centre")) {
-            tutorial_restart_requested = true;
+        } else if (!strcmp(line, "reader centre")) {
+            reader_recentre_requested = true;
             puts("Dial centre capture queued.");
+        } else if (!strncmp(line, "reader mount ", 13)) {
+            int turns;
+            if (sscanf(line + 13, "%d", &turns) == 1 && turns >= 0 &&
+                turns <= 3) {
+                char setting[2] = {(char)('0' + turns), 0};
+                imu_quarter_turns = turns;
+                reader_recentre_requested = true;
+                save_setting("imu_quarters", setting);
+                printf("IMU mounted %d quarter turn(s) from the screen.\n",
+                       turns);
+            } else {
+                puts("Usage: reader mount <0-3 quarter turns>");
+            }
         } else if (!strcmp(line, "mouse axis x") ||
                    !strcmp(line, "mouse axis y")) {
             char axis = line[strlen(line) - 1];
@@ -802,7 +799,7 @@ void app_main(void) {
     } else {
         ESP_LOGE(TAG, "Display sample queue allocation failed");
     }
-    reader_samples = xQueueCreate(1, sizeof(reader_sample_t));
+    reader_frames = xQueueCreate(1, sizeof(aw_frame_t));
     xTaskCreate(button_loop, "button", 6144, NULL, 5, NULL);
     if (!tactile_ble_mouse_init(device_role, device_id,
                                 ble_mouse_status_changed)) {

@@ -347,10 +347,12 @@ extern "C" void tactile_display_reader(const aw_frame_t *item) {
     reader_canvas.setTextDatum(lgfx::textdatum_t::middle_center);
     reader_canvas.setTextSize(1);
     reader_canvas.setTextColor(muted, background);
-    reader_canvas.drawString("v0.7 dial", 64, 28);
+    char label[32];
+    std::snprintf(label, sizeof(label), "dial %s", current_version);
+    reader_canvas.drawString(label, 64, 28);
     reader_canvas.drawString(item->hint, 64, 94);
     reader_canvas.setTextColor(teal, background);
-    reader_canvas.drawString(item->after, 64, 106);
+    reader_canvas.drawString(item->status, 64, 106);
 
     int anchor = aw_fixation_index(item->word);
     size_t length = std::strlen(item->word);

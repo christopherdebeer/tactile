@@ -1,6 +1,6 @@
 # Firmware — AtomS3R
 
-**Firmware 0.7.0 is the direct-dial reader experiment.** It retains native USB,
+**Firmware 0.7.1 is the direct-dial reader experiment.** It retains native USB,
 100Hz sensor acquisition, captive Wi-Fi setup, BLE mouse diagnostics and stable
 HTTPS A/B OTA. No additional hardware sensors or haptics are required.
 
@@ -27,8 +27,8 @@ After that, use the USB console:
     role pebble-01
     reader pace 440
     reader invert-roll off
-    reader invert-pitch off
-    reader tutorial restart
+    reader mount 1
+    reader centre
     mouse axis y
     mouse invert-y on
     mouse gain 22 28
@@ -55,11 +55,17 @@ The detent stops inside 6° and releases beyond 8°. A quadratic response reache
 There are no pitch commands, links, focus dwell or mandatory tutorial.
 
 The reader uses one looping passage. Lay flat then lift and settle to recapture
-centre without losing the word. `reader centre` and the legacy
-`reader tutorial restart` also recapture. Stored v0.6 tutorial completion is
-ignored; no settings or notes are erased. `reader invert-roll on|off` changes
-the dial direction only, never the text's upright direction. Pitch inversion
-is retained for diagnostic compatibility but has no interaction effect.
+centre without losing the word; `reader centre` also recaptures.
+`reader invert-roll on|off` changes the dial direction only, never the text's
+upright direction. Old v0.6 settings (tutorial completion, notes, pitch
+inversion) are left in NVS but no longer read.
+
+The reader works in the screen frame (x right, y up the screen, z toward the
+viewer). `board.h` rotates the BMI270's axes into it: on pebble-01 screen-up is
+sensor −X, one quarter turn (`TACTILE_IMU_QUARTER_TURNS 1`). v0.7.0 had no
+rotation, which drew the text 90° counter-clockwise. If a unit differs,
+`reader mount <0-3>` sets and saves the quarter turns over USB without a
+rebuild. Raw telemetry stays in the sensor frame.
 
 Gyro prediction follows screen roll and gravity corrects drift. The same
 estimate drives the dial and an independent absolute text counter-rotation.
@@ -70,8 +76,10 @@ from a face-up one; this experiment assumes the screen faces its user.
 The one word, fixed recognition anchor and signed rate are drawn into a second
 128×128 RGB565 canvas. Antialiased rotation composites into the existing frame
 before one LCD transfer. Text is inset to avoid clipping during rotation.
-Quarter-degree angle changes request redraws; input is nominally 50Hz and actual
-display latency/frame rate still need physical measurement.
+Quarter-degree angle changes request redraws. The reader ticks in the 100Hz
+sensor task on each sample's own timestamp and hands frames to the display
+task, so a slow LCD transfer drops frames rather than delaying input. Display
+latency and frame rate still need physical measurement.
 
 The boot-time two-second button hold in the first five seconds still opens
 Wi-Fi setup. Normal reading does not use the screen-button. USB `view debug`
