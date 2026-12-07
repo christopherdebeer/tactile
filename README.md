@@ -2,9 +2,11 @@
 
 A standalone, one-handed tactile HID research device: **pebble or sphere**, built around two M5Stack **AtomS3R** (ESP32-S3-N8R8) modules. Motion, eventually capacitive fabric and force sensing, become low-latency intentional input; haptics express state without requiring a host application.
 
-**v0.7.0 — direct speed dial with upright text.** This release isolates the
-basic handling experiment on the battery-powered AtomS3R. Physical feel and
-battery runtime require device testing; host tests cover the control law.
+**v0.7.1 — direct speed dial with upright text.** This release isolates the
+basic handling experiment on the battery-powered AtomS3R. 0.7.1 fixes the text
+sitting 90° counter-clockwise (the IMU is mounted a quarter turn from the LCD)
+and runs the dial at 100 Hz, independent of drawing. Physical feel and battery
+runtime require device testing; host tests cover the control law.
 
 ## Using the dial
 
@@ -29,7 +31,7 @@ capability tutorial are suspended. Existing tutorial completion does not block
 this release. Saved notes and configuration are not erased. BLE mouse remains
 available in USB-selected diagnostics; the dial does not emit mouse commands.
 
-After OTA, the display identifies this experiment as **v0.7 dial**. Wi-Fi
+After OTA, the display identifies this experiment as **dial 0.7.1**. Wi-Fi
 provisioning and the stable OTA polling mechanism are unchanged.
 
 ## Architecture

@@ -8,7 +8,7 @@ lines containing a valid JSON object.
 ## Observation record
 
 ```json
-{"schema_version":1,"type":"observation","device_id":"d34238","role":"pebble-01","firmware_version":"0.6.0","sequence":790,"monotonic_us":9090090,"dropped":0,"acceleration_mps2":[0.708684,8.432379,4.384382],"angular_velocity_rps":[-0.001065,0.002131,0.0],"magnetic_field_ut":[30.0,5.0,2.0],"reader":{"ready":true,"roll_rad":0.12,"pitch_rad":-0.03,"rate":1.3,"roll_active":true,"roll_armed":true,"tilt_latched":false,"focused":false,"tutorial_active":true,"tutorial_complete":false,"tutorial_stage":"reverse"},"button":false,"capacitance":[],"pressure":[],"quality_flags":7}
+{"schema_version":1,"type":"observation","device_id":"d34238","role":"pebble-01","firmware_version":"0.7.1","sequence":790,"monotonic_us":9090090,"dropped":0,"acceleration_mps2":[0.708684,8.432379,4.384382],"angular_velocity_rps":[-0.001065,0.002131,0.0],"magnetic_field_ut":[30.0,5.0,2.0],"reader":{"ready":true,"roll_rad":0.12,"pitch_rad":-0.03,"rate":1.3,"text_rotation_rad":-0.4,"word_index":7,"dial_active":true,"mount_quarter_turns":1},"button":false,"capacitance":[],"pressure":[],"quality_flags":7}
 ```
 
 Fields:
@@ -23,22 +23,25 @@ Fields:
   samples or missed scheduling periods.
 - `monotonic_us`: microseconds since device boot from the ESP monotonic timer.
 - `dropped`: sequence slots missing since the previous emitted observation.
-- `acceleration_mps2`: x/y/z acceleration in metres per second squared.
-- `angular_velocity_rps`: x/y/z angular velocity in radians per second.
+- `acceleration_mps2`: x/y/z acceleration in metres per second squared, in
+  the BMI270's own sensor frame (never remapped).
+- `angular_velocity_rps`: x/y/z angular velocity in radians per second, in the
+  sensor frame.
 - `magnetic_field_ut`: compensated x/y/z magnetic field in microtesla, or
   `null` when the BMM150 is unavailable.
-- `reader`: optional reader state, present in firmware 0.6.0 and
-  later:
-  - `ready`: a stable reading pose has been captured.
-  - `roll_rad`, `pitch_rad`: filtered screen-space angles relative to that
-    pose.
-  - `rate`: retained signed RSVP multiplier; negative values read backward
-    and zero is paused.
-  - `roll_active`, `roll_armed`: analog pace-control recognition state.
-  - `tilt_latched`: a depth gesture fired and must return to neutral.
-  - `focused`: the paused word completed its stillness dwell.
-  - `tutorial_active`, `tutorial_complete`, `tutorial_stage`: first-use
-    capability-gate state.
+- `reader`: optional reader state (firmware 0.7.1 and later; see the history
+  below for earlier fields):
+  - `ready`: a stable centre pose has been captured.
+  - `roll_rad`, `pitch_rad`: screen-frame angles relative to that centre.
+  - `rate`: signed angle-to-speed multiplier; negative reads backward and
+    zero is paused.
+  - `text_rotation_rad`: absolute text counter-rotation, independent of the
+    centre and of dial inversion.
+  - `word_index`: index into the fixed 25-word passage.
+  - `dial_active`: outside the centre detent.
+  - `mount_quarter_turns`: quarter turns from sensor to screen frame used by
+    the reader (`board.h`, overridable by `reader mount`). Replaying raw
+    samples through the reader must apply the same rotation.
 - `button`: current active-low screen-button state.
 - `capacitance`, `pressure`: reserved raw vectors, empty until later phases.
 - `quality_flags`: bit mask: `0x01` acceleration valid, `0x02` gyro valid,
@@ -68,13 +71,20 @@ records to those produced during capture.
 Schema additions remain optional within version 1. Removing fields, changing
 units or changing field meaning requires a new `schema_version`.
 
-## v0.7 direct-dial interpretation
+## Reader field history
 
-`rate` is now the direct signed angle-to-speed result, rather than retained
-speed. `roll_active` means outside the pause detent; `roll_armed` follows
-orientation readiness. Focus/tilt flags remain false and tutorial is complete.
-Firmware version distinguishes this experiment from the v0.6 recogniser.
-Additional optional fields are `text_rotation_rad` (absolute counter-rotation,
-independent of neutral and inversion) and `word_index` (index in the fixed
-25-word passage). Raw acquisition and the existing button replay are unchanged.
-The current replay CLI still replays button transitions, not the dial engine.
+The `reader` object is optional diagnostic state, not part of the immutable raw
+observation, so its fields follow the firmware experiment:
+
+- 0.6.x: retained-pace recogniser with `roll_active`, `roll_armed`,
+  `tilt_latched`, `focused`, `tutorial_active`, `tutorial_complete`,
+  `tutorial_stage`.
+- 0.7.0: direct dial; same fields as 0.6 (most constant) plus
+  `text_rotation_rad` and `word_index`. The reader assumed sensor +Y was
+  screen-up, which put the text 90° counter-clockwise on the device.
+- 0.7.1: drops the constant legacy fields; adds `dial_active` and
+  `mount_quarter_turns`; the reader now ticks at 100 Hz in the sensor task on
+  each sample's timestamp.
+
+Consumers should key reader interpretation on `firmware_version`. The replay
+CLI still replays button transitions, not the dial engine.
